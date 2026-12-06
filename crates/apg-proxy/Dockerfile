@@ -2,7 +2,7 @@
 # Build context: the repository root (the cargo workspace).
 #
 # Targets:
-#   toolchain  Rust plus the system libraries the workspace needs
+#   toolchain  Rust plus the system libraries the workspace needs (protoc for the etcd client)
 #   test-run   runs the workspace unit tests as a build step; needs no services
 #   lint       clippy with warnings denied
 #   runtime    the node image (default)
@@ -16,6 +16,7 @@
 FROM rust:1.92-slim-bookworm AS toolchain
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake libssl-dev pkg-config build-essential \
+       protobuf-compiler libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/* \
     && rustup component add rustfmt clippy
 WORKDIR /app

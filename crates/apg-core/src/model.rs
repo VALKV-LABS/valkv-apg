@@ -35,7 +35,7 @@ impl ChangeEvent {
 /// Event kinds this build understands. Anything else is skipped and counted.
 pub const KINDS: &[&str] = &[
     "workspace", "domain", "certificate", "ca_certificate", "service", "route", "plugin", "consumer",
-    "credential", "wasm_module", "flag", "setting", "acme_challenge",
+    "credential", "wasm_module", "flag", "setting", "acme_challenge", "shard_map",
 ];
 
 fn d_true() -> bool { true }
@@ -121,12 +121,156 @@ pub struct LoadBalancing {
     pub strategy: String,
     #[serde(default = "d_client_ip")]
     pub hash_key: String,
+    /// With `strategy: partition`: how a request finds its shard.
+    #[serde(default)]
+    pub partition: Option<Partitioning>,
 }
 
 impl Default for LoadBalancing {
     fn default() -> Self {
-        Self { strategy: d_round_robin(), hash_key: d_client_ip() }
+        Self { strategy: d_round_robin(), hash_key: d_client_ip(), partition: None }
     }
+}
+
+fn d_primary() -> String { "primary".into() }
+fn d_shard_header() -> Option<String> { Some("x-shard-id".into()) }
+fn d_epoch_header() -> Option<String> { Some("x-expected-epoch".into()) }
+fn d_stale_statuses() -> Vec<u16> { vec![412, 503] }
+fn d_stale_grpc_statuses() -> Vec<u32> { vec![9, 14] }
+fn d_failover_attempts() -> u32 { 2 }
+fn d_failover_wait() -> u64 { 250 }
+fn d_xxh3() -> String { "xxh3_64".into() }
+
+/// Shard-aware routing of a service (`strategy: partition`): the request's
+/// partition key is hashed into a shard map, and the request goes to that
+/// shard's primary, or for a read, when allowed, to a readable replica.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Partitioning {
+    /// The shard map, by id or by name in the service's workspace.
+    #[serde(default)]
+    pub shard_map: Option<String>,
+    /// Instead of one shard map: a key selector whose value names the shard
+    /// map (by name, in the service's workspace), such as `path_segment:2` for
+    /// `/tables/<table>/...`.
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Key selector for the partition key: `header:<name>`, `query:<name>`,
+    /// `path_segment:<n>`, `cookie:<name>`, `json:<field>`, ...
+    pub key: String,
+    /// `primary`: every request goes to the primary. `replica`: reads (GET,
+    /// HEAD, OPTIONS) may go to a readable replica; writes never do.
+    #[serde(default = "d_primary")]
+    pub read_preference: String,
+    #[serde(default)]
+    pub headers: PartitionHeaders,
+    #[serde(default)]
+    pub failover: Failover,
+}
+
+/// Headers the node sets on the forwarded request. Any copy the client sent is
+/// removed first, so a client cannot choose them. `None` sends nothing.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct PartitionHeaders {
+    #[serde(default = "d_shard_header")]
+    pub shard: Option<String>,
+    #[serde(default = "d_epoch_header")]
+    pub epoch: Option<String>,
+    /// Carries the authenticated consumer's `custom_id` (or its id).
+    #[serde(default)]
+    pub tenant: Option<String>,
+}
+
+impl Default for PartitionHeaders {
+    fn default() -> Self {
+        Self { shard: d_shard_header(), epoch: d_epoch_header(), tenant: None }
+    }
+}
+
+/// What the node does when a backend says it is not (or no longer) the
+/// shard's primary: wait for the shard map to change, then send the request to
+/// the new primary.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Failover {
+    /// Response statuses that may mean "stale epoch / not primary".
+    #[serde(default = "d_stale_statuses")]
+    pub statuses: Vec<u16>,
+    /// The same for gRPC, which answers errors with HTTP 200: `grpc-status`
+    /// codes of a trailers-only response (9 FAILED_PRECONDITION, 14 UNAVAILABLE).
+    #[serde(default = "d_stale_grpc_statuses")]
+    pub grpc_statuses: Vec<u32>,
+    /// When set, a response counts as stale only if it carries this header. A
+    /// numeric value is taken as the epoch to wait for.
+    #[serde(default)]
+    pub header: Option<String>,
+    /// Most failovers for one request.
+    #[serde(default = "d_failover_attempts")]
+    pub attempts: u32,
+    /// Longest wait for the shard map to change, within the route's deadline.
+    #[serde(default = "d_failover_wait")]
+    pub wait_ms: u64,
+}
+
+impl Default for Failover {
+    fn default() -> Self {
+        Self { statuses: d_stale_statuses(), grpc_statuses: d_stale_grpc_statuses(), header: None, attempts: d_failover_attempts(), wait_ms: d_failover_wait() }
+    }
+}
+
+/// A bound of a shard's hash range: a number, or a string holding a decimal
+/// or `0x` hexadecimal number, since some JSON writers cannot hold 64 bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HashBound(pub u64);
+
+impl<'de> Deserialize<'de> for HashBound {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Number(n) => n.as_u64().map(HashBound).ok_or_else(|| serde::de::Error::custom("a hash bound is a whole number from 0 to 2^64-1")),
+            Value::String(s) => {
+                let parsed = match s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => s.parse::<u64>(),
+                };
+                parsed.map(HashBound).map_err(|_| serde::de::Error::custom(format!("'{s}' is not a hash bound")))
+            }
+            _ => Err(serde::de::Error::custom("a hash bound is a number or a string")),
+        }
+    }
+}
+
+/// A secondary copy of a shard.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Replica {
+    pub target: String,
+    /// May serve reads when the service's `read_preference` is `replica`.
+    #[serde(default)]
+    pub readable: bool,
+}
+
+/// One shard: a contiguous range of the hash space and who holds it.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Shard {
+    pub id: String,
+    /// Inclusive `[start, end]` of the hash space.
+    pub range: (HashBound, HashBound),
+    /// Fencing generation: grows with every change of primary.
+    #[serde(default)]
+    pub epoch: u64,
+    /// `host:port` of the primary. Writes go here and nowhere else.
+    pub primary: String,
+    #[serde(default)]
+    pub replicas: Vec<Replica>,
+}
+
+/// The topology of one partitioned resource (a table, a namespace): typically
+/// written by the storage system's coordinator, not by hand.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct ShardMap {
+    pub name: String,
+    /// `xxh3_64` of the key's bytes, or `identity` for a key that already is a
+    /// number in the hash space.
+    #[serde(default = "d_xxh3")]
+    pub hash: String,
+    pub shards: Vec<Shard>,
 }
 
 /// TLS towards the upstream (spec §7.6). The references hold ids.

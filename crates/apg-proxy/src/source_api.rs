@@ -220,8 +220,13 @@ impl ApiSource {
 }
 
 /// RFC 3339 timestamp of now, without pulling in a date library.
-fn chrono_now() -> String {
-    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+pub(crate) fn chrono_now() -> String {
+    chrono_now_plus(0)
+}
+
+/// RFC 3339 timestamp of `secs` seconds from now.
+pub(crate) fn chrono_now_plus(ahead: u64) -> String {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + ahead;
     let (days, rem) = (secs / 86_400, secs % 86_400);
     // Civil-from-days (Howard Hinnant's algorithm).
     let z = days as i64 + 719_468;

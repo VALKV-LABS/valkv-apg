@@ -5,6 +5,28 @@ the project uses [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+- etcd as a configuration source (`APG_CONFIG_SOURCE=etcd`, `APG_ETCD_*`). Nodes read
+  resources from `<prefix>resources/<kind>/<id>`. They take a snapshot and then watch from the
+  next revision, read the prefix again when etcd has compacted past them, and start warm from
+  their cache. They keep serving through etcd outages and report their status under
+  `<prefix>nodes/`. A change is usually live on every node within a few milliseconds. TLS,
+  mutual TLS and etcd users are supported. See the [etcd guide](docs/src/guides/etcd.md) (#17).
+- Shard-aware routing (`load_balancing.strategy: partition`) over a new `shard_map` resource,
+  which holds hash ranges, an epoch per shard, a primary and replicas. The partition key comes
+  from a header (including gRPC metadata), the query, a cookie, a path segment or a JSON body
+  field, and is hashed with `xxh3_64`. Writes always go to the primary; reads may go to a
+  readable replica. The node sets `x-shard-id` and `x-expected-epoch`, and optionally a tenant
+  header, and removes any copies the client sent. When a backend answers that it is no longer
+  the primary (HTTP 412/503, or gRPC `FAILED_PRECONDITION`/`UNAVAILABLE`), the node waits for
+  the map to move and sends the request, body included, to the new primary. New error codes:
+  `PARTITION_KEY_REQUIRED`, `SHARD_MAP_NOT_FOUND`, `NO_SHARD`. New metric:
+  `apg_partition_failovers_total`. See
+  [sharded backends](docs/src/guides/sharded-backends.md) (#17).
+- ACME in etcd mode: the nodes share one Let's Encrypt account and take turns ordering
+  certificates through etcd leases, without Postgres or the admin. Requires
+  `APG_SECRET_KEY` (#17).
+
 ## [0.1.4] - 2026-11-17
 
 ### Added

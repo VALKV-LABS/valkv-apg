@@ -30,6 +30,7 @@ Both processes serve Prometheus metrics at `/metrics`: the node on its managemen
 | `apg_cache_requests_total` | counter | `result` | Requests seen by the response cache, by result. |
 | `apg_cache_bytes` | gauge |  | Memory held by cached responses. |
 | `apg_upstream_fail_open_total` | counter |  | Requests sent to a backend although every backend's circuit was open. |
+| `apg_partition_failovers_total` | counter | `workspace`, `service`, `outcome` | Answers or connection failures that said a shard's primary had moved, by what the node did: retried (sent to the new primary), unchanged (the shard map did not move in time) or exhausted (no failover left). |
 | `apg_upstream_retries_total` | counter | `workspace`, `service` | Attempts made after a failed first attempt. |
 | `apg_backend_healthy` | gauge | `workspace`, `service`, `backend` | 1 while a backend passes its active health check, 0 while it fails. |
 | `apg_backend_circuit_open` | gauge | `workspace`, `service`, `backend` | 1 while a backend's circuit is open. |

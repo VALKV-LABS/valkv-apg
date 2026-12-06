@@ -36,6 +36,11 @@ http-body-util  = "0.1"
 # Client for the config API (api_poll source)
 reqwest = { version = "0.12", features = ["json", "native-tls"] }
 
+# Client for the etcd config source and certificate coordination. Builds need
+# `protoc`. TLS is tonic's (rustls): the client's OpenSSL transport does not
+# set TCP_NODELAY, which costs every request ~40 ms.
+etcd-client = { version = "0.21", features = ["tls", "tls-roots"] }
+
 # Local config cache
 fjall = "2"
 
@@ -68,3 +73,5 @@ prometheus         = { version = "0.13", features = ["process"] }
 
 [dev-dependencies]
 tempfile = "3"
+# An HTTP/2 (gRPC-shaped) backend in the partition tests.
+hyper = { version = "1", features = ["server", "http2"] }

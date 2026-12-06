@@ -27,6 +27,8 @@
 - [Many tenants on one gateway](guides/multi-tenant.md)
 - [Traffic splitting and canaries](guides/traffic-splitting.md)
 - [TCP routing by SNI (Redis and friends)](guides/tcp-routing.md)
+- [Configuration from etcd](guides/etcd.md)
+- [Sharded backends: primary and replica routing](guides/sharded-backends.md)
 - [Observability](guides/observability.md)
 - [GitOps with apgctl](guides/gitops.md)
 - [Single sign-on for the console](guides/single-sign-on.md)

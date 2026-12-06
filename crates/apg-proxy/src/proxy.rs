@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use apg_core::consumers::Consumer;
+use apg_core::model::Partitioning;
 use apg_core::path;
 use apg_core::plugins::Site;
 use apg_core::snapshot::{CompiledRewrite, CompiledRoute, Matched, Request as MatchRequest, ServiceEntry, Snapshot};
@@ -39,6 +40,7 @@ use crate::plugins::{AUTH_TYPES, Built, FAIL_CLOSED, Req, Verdict};
 use crate::metrics;
 use crate::mtls::ClientCert;
 use crate::net::{Cidr, client_ip, normalize_host};
+use crate::partition::{self, Refusal, Routed};
 use crate::response_cache::{self, Pending, lifetime, storable_headers};
 use crate::transform::{BodyRewrite, Compression, Rendered, Vars, is_json};
 use crate::upstream::{Picked, failure_reason, hash_parts, weighted_pick};
@@ -164,6 +166,11 @@ pub struct Ctx {
     upstream_ms: Option<u64>,
     /// Whether this request is counted in the gauge of requests in progress.
     counted_active: bool,
+    /// For a service that routes by partition key: where the request went.
+    partition: Option<Routed>,
+    /// The shard map moved the request's shard after a stale answer: the next
+    /// attempt goes to the new primary without waiting again.
+    failover_ready: bool,
 }
 
 const REQUEST_ID_HEADER: &str = "x-request-id";
@@ -219,6 +226,7 @@ impl KeySource<'_> {
                 ("header", name) => header(self.req, name).unwrap_or(""),
                 ("cookie", name) => header(self.req, "cookie").unwrap_or("").split(';').filter_map(|pair| pair.trim().split_once('=')).find(|(k, _)| *k == name).map_or("", |(_, v)| v),
                 ("path_prefix", n) => return n.parse().ok().map(|n| crate::limits::path_prefix(self.path, n)),
+                ("path_segment", n) => n.parse().ok().and_then(|n| partition::path_segment(self.path, n)).unwrap_or(""),
                 ("query", name) => self.query.split('&').map(|pair| pair.split_once('=').unwrap_or((pair, ""))).find(|(k, _)| *k == name).map_or("", |(_, v)| v),
                 _ => "",
             },
@@ -318,6 +326,89 @@ impl ApgProxy {
     fn refuse<T>(ctx: &mut Ctx, refusal: (u16, &'static str, &'static str)) -> pingora_core::Result<T> {
         ctx.refusal = Some(refusal);
         Err(Error::explain(ErrorType::Custom(refusal.1), refusal.2))
+    }
+
+    /// Finds the shard of a partitioned request and the backend for its first
+    /// attempt. `Err` is the answer to give instead.
+    #[allow(clippy::too_many_arguments)]
+    async fn route_partition(&self, session: &mut Session, ctx: &mut Ctx, snapshot: &Snapshot, service: &ServiceEntry, matched: &Matched, query: &str, cfg: &Partitioning) -> pingora_core::Result<Result<Picked, Refusal>> {
+        let selectors = [Some(cfg.key.as_str()), cfg.namespace.as_deref()];
+        let body = if selectors.iter().flatten().any(|s| s.starts_with("json:")) {
+            match Self::read_body(session).await? {
+                Ok(body) => Some(body),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            None
+        };
+        let eval = |selector: &str| -> Result<Option<String>, Refusal> {
+            match selector.strip_prefix("json:") {
+                Some(field) => partition::json_field(body.as_deref().unwrap_or_default(), field),
+                None => Ok(self.key_source(session, ctx, matched, query).value(selector)),
+            }
+        };
+        let (reference, from_namespace) = match (&cfg.namespace, &cfg.shard_map) {
+            (Some(namespace), _) => match eval(namespace) {
+                Ok(Some(name)) => (name, true),
+                Ok(None) => return Ok(Err(partition::KEY_REQUIRED)),
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            (None, Some(map)) => (map.clone(), false),
+            (None, None) => return Ok(Err(partition::NO_SHARD)),
+        };
+        let key = match eval(&cfg.key) {
+            Ok(Some(key)) => key,
+            Ok(None) => return Ok(Err(partition::KEY_REQUIRED)),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let shard = match partition::locate(snapshot, service, &reference, &key, from_namespace) {
+            Ok(shard) => shard,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let replica_read = cfg.read_preference == "replica" && partition::is_read(&ctx.method);
+        let picked = self.gateway.upstreams.select_partition(snapshot, service, &shard, replica_read);
+        ctx.partition = Some(Routed { map: reference, key, shard: shard.id, epoch: shard.epoch, primary: shard.primary, replica_read, failovers: 0 });
+        Ok(Ok(picked))
+    }
+
+    /// Chooses the backend for another attempt of a partitioned request, from
+    /// the live shard map, not the one the request started with. After a
+    /// failure to reach the primary the node first waits, briefly, for the
+    /// map to name a new one.
+    async fn reroute_partition(&self, ctx: &mut Ctx, service: &ServiceEntry, cfg: &Partitioning) -> Result<Picked, Refusal> {
+        let Some(mut routed) = ctx.partition.clone() else { return Err(NO_BACKEND) };
+        // A replica that failed a read: the primary has it too, at once.
+        let replica_failed = routed.replica_read && ctx.backend_target != routed.primary;
+        if !ctx.failover_ready && !replica_failed && routed.failovers < cfg.failover.attempts {
+            let moved = partition::wait_for_move(&self.gateway, service, &routed, None, partition::wait_budget(&cfg.failover, ctx.deadline)).await;
+            metrics::PARTITION_FAILOVERS.with_label_values(&[&service.workspace_id, &service.spec.name, if moved { "retried" } else { "unchanged" }]).inc();
+            if moved {
+                routed.failovers += 1;
+            }
+        }
+        ctx.failover_ready = false;
+        let snapshot = self.gateway.snapshot();
+        let shard = partition::locate(&snapshot, service, &routed.map, &routed.key, cfg.namespace.is_some())?;
+        let picked = self.gateway.upstreams.select_partition(&snapshot, service, &shard, routed.replica_read && !replica_failed);
+        ctx.partition = Some(Routed { shard: shard.id, epoch: shard.epoch, primary: shard.primary, ..routed });
+        Ok(picked)
+    }
+
+    /// Reads the whole request body, which the proxy engine keeps and sends
+    /// upstream afterwards. Refused when it is larger than the engine keeps.
+    async fn read_body(session: &mut Session) -> pingora_core::Result<Result<Vec<u8>, Refusal>> {
+        session.as_mut().enable_retry_buffering();
+        let mut body = Vec::new();
+        while let Some(chunk) = session.read_request_body().await? {
+            body.extend_from_slice(&chunk);
+            if body.len() > partition::JSON_BODY_LIMIT {
+                return Ok(Err(partition::BODY_TOO_LARGE));
+            }
+        }
+        if session.as_ref().retry_buffer_truncated() {
+            return Ok(Err(partition::BODY_TOO_LARGE));
+        }
+        Ok(Ok(body))
     }
 
     fn key_source<'a>(&self, session: &'a Session, ctx: &'a Ctx, matched: &'a Matched, query: &'a str) -> KeySource<'a> {
@@ -950,16 +1041,28 @@ impl ProxyHttp for ApgProxy {
         }
 
         // ── Backend ──────────────────────────────────────────────────────────
-        let Some(picked) = self.gateway.upstreams.select(&snapshot, &service, ctx.hash_key.as_deref(), &[]) else {
-            self.respond_error(session, ctx, NO_BACKEND.0, NO_BACKEND.1, NO_BACKEND.2).await?;
-            return Ok(true);
+        let picked = match partition::settings(&service).cloned() {
+            Some(cfg) => match self.route_partition(session, ctx, &snapshot, &service, &matched, &query, &cfg).await? {
+                Ok(picked) => picked,
+                Err((status, code, message)) => {
+                    self.respond_error(session, ctx, status, code, message).await?;
+                    return Ok(true);
+                }
+            },
+            None => {
+                let Some(picked) = self.gateway.upstreams.select(&snapshot, &service, ctx.hash_key.as_deref(), &[]) else {
+                    self.respond_error(session, ctx, NO_BACKEND.0, NO_BACKEND.1, NO_BACKEND.2).await?;
+                    return Ok(true);
+                };
+                picked
+            }
         };
         ctx.backend_target = picked.backend.target.clone();
         ctx.picked = Some(picked);
 
         if self.settings.stub_upstream {
             // Test mode: describe the routing decision instead of forwarding.
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "stub": true,
                 "route": matched.route.name,
                 "service": service.spec.name,
@@ -967,8 +1070,12 @@ impl ProxyHttp for ApgProxy {
                 "workspace": matched.workspace_id,
                 "upstream_path": upstream_path(&matched.route, matched.matched_prefix.as_deref(), &ctx.path),
                 "client_ip": ctx.client_ip,
-            })
-            .to_string();
+            });
+            if let Some(routed) = &ctx.partition {
+                body["shard"] = routed.shard.clone().into();
+                body["epoch"] = routed.epoch.into();
+            }
+            let body = body.to_string();
             let mut head = ResponseHeader::build(200, None)?;
             head.insert_header("content-type", "application/json")?;
             head.insert_header("content-length", body.len().to_string())?;
@@ -990,8 +1097,17 @@ impl ProxyHttp for ApgProxy {
         let upstreams = &self.gateway.upstreams;
         loop {
             if ctx.picked.is_none() {
-                let Some(picked) = upstreams.select(&snapshot, &service, ctx.hash_key.as_deref(), &ctx.tried) else {
-                    return Self::refuse(ctx, NO_BACKEND);
+                let picked = match partition::settings(&service).filter(|_| ctx.partition.is_some()) {
+                    Some(cfg) => match self.reroute_partition(ctx, &service, cfg).await {
+                        Ok(picked) => picked,
+                        Err(refusal) => return Self::refuse(ctx, refusal),
+                    },
+                    None => {
+                        let Some(picked) = upstreams.select(&snapshot, &service, ctx.hash_key.as_deref(), &ctx.tried) else {
+                            return Self::refuse(ctx, NO_BACKEND);
+                        };
+                        picked
+                    }
                 };
                 ctx.backend_target = picked.backend.target.clone();
                 ctx.picked = Some(picked);
@@ -1121,6 +1237,25 @@ impl ProxyHttp for ApgProxy {
             }
         }
 
+        // Routing headers of a partitioned service: set by the node alone (any
+        // copy from the client, or from a plugin, is replaced), last, so the
+        // backend can trust the shard and epoch it is told.
+        if let (Some(routed), Some(cfg)) = (&ctx.partition, partition::settings(service)) {
+            let names = &cfg.headers;
+            for name in [&names.shard, &names.epoch, &names.tenant].into_iter().flatten() {
+                upstream.remove_header(name.as_str());
+            }
+            if let Some(name) = &names.shard {
+                upstream.insert_header(name.clone(), routed.shard.as_str())?;
+            }
+            if let Some(name) = &names.epoch {
+                upstream.insert_header(name.clone(), routed.epoch.to_string())?;
+            }
+            if let (Some(name), Some(consumer)) = (&names.tenant, &ctx.consumer) {
+                upstream.insert_header(name.clone(), consumer.custom_id.as_deref().unwrap_or(consumer.id.as_str()))?;
+            }
+        }
+
         // Host header (spec HDR-3).
         match service.spec.host_header.as_str() {
             "preserve" => {}
@@ -1132,6 +1267,41 @@ impl ProxyHttp for ApgProxy {
             }
         }
         Ok(())
+    }
+
+    /// A partitioned request that a backend refuses as stale (not the primary,
+    /// or an outdated epoch) goes to the shard's new primary once the shard
+    /// map has moved, within the failover budget. The refusal is never shown
+    /// to the client then; if the map does not move in time, it is.
+    async fn upstream_response_filter(&self, session: &mut Session, upstream_response: &mut ResponseHeader, ctx: &mut Self::CTX) -> pingora_core::Result<()> {
+        let (Some(routed), Some(service)) = (ctx.partition.clone(), ctx.service.clone()) else { return Ok(()) };
+        let Some(cfg) = partition::settings(&service) else { return Ok(()) };
+        let lookup = |name: &str| upstream_response.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let Some(at_least) = partition::stale(&cfg.failover, upstream_response.status.as_u16(), &lookup) else { return Ok(()) };
+        let outcome = |o: &str| metrics::PARTITION_FAILOVERS.with_label_values(&[&service.workspace_id, &service.spec.name, o]).inc();
+        // The whole request must still be at hand to send it again.
+        if routed.failovers >= cfg.failover.attempts || session.as_ref().retry_buffer_truncated() {
+            outcome("exhausted");
+            return Ok(());
+        }
+        if !partition::wait_for_move(&self.gateway, &service, &routed, at_least, partition::wait_budget(&cfg.failover, ctx.deadline)).await {
+            outcome("unchanged");
+            return Ok(());
+        }
+        outcome("retried");
+        tracing::info!(request_id = %ctx.request_id, service = %service.spec.name, shard = %routed.shard, epoch = routed.epoch, backend = %ctx.backend_target, "stale answer from a former primary; sending the request to the new one");
+        if let Some(p) = ctx.partition.as_mut() {
+            p.failovers += 1;
+        }
+        // The backend refused without acting, so the request may go again
+        // whatever its method. This attempt says nothing against the backend.
+        ctx.failover_ready = true;
+        ctx.picked = None;
+        ctx.recorded = true;
+        ctx.upstream_status = None;
+        let mut e = Error::create(ErrorType::Custom("STALE_EPOCH"), ErrorSource::Upstream, Some("the backend is no longer the shard's primary".into()), None);
+        e.set_retry(true);
+        Err(e)
     }
 
     async fn request_body_filter(&self, _session: &mut Session, body: &mut Option<Bytes>, end_of_stream: bool, ctx: &mut Self::CTX) -> pingora_core::Result<()> {
@@ -1309,6 +1479,11 @@ impl ProxyHttp for ApgProxy {
     /// the upstream, so it is sent again only when that is safe (spec UP-10).
     fn error_while_proxy(&self, peer: &HttpPeer, session: &mut Session, e: Box<Error>, ctx: &mut Self::CTX, client_reused: bool) -> Box<Error> {
         let mut e = e.more_context(format!("Peer: {peer}"));
+        if ctx.failover_ready {
+            // A stale answer and a moved shard: the next attempt goes to the new primary.
+            e.set_retry(!session.as_ref().retry_buffer_truncated() && session.response_written().is_none());
+            return e;
+        }
         if !matches!(e.esource(), ErrorSource::Upstream) {
             // The client went away or sent something invalid: not the backend's doing.
             e.set_retry(false);

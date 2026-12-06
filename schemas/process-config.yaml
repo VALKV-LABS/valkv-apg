@@ -6,10 +6,17 @@
 # Fields: name, component (node|admin|cli), type, default, required_when, description, phase
 variables:
   # ── Node ──────────────────────────────────────────────────────────────────
-  - { name: APG_CONFIG_SOURCE, component: node, type: enum, values: [file, api_poll, db_tail], default: file, phase: "0", description: "Where the node reads configuration from. An unknown value fails startup." }
+  - { name: APG_CONFIG_SOURCE, component: node, type: enum, values: [file, api_poll, etcd, db_tail], default: file, phase: "0", description: "Where the node reads configuration from. An unknown value fails startup." }
   - { name: APG_CONFIG_FILE, component: node, type: path, default: /etc/apg/apg.yaml, phase: "2a", description: "File or directory of apg.yaml documents. file source only." }
-  - { name: APG_NODE_ID, component: node, type: string, required_when: "source is api_poll or db_tail", phase: "0", description: "Stable, non-empty identity of this node. Defaults to the host name in file mode." }
+  - { name: APG_NODE_ID, component: node, type: string, required_when: "source is api_poll, etcd or db_tail", phase: "0", description: "Stable, non-empty identity of this node. Defaults to the host name in file mode." }
   - { name: APG_CONFIG_URL, component: node, type: url, required_when: "source is api_poll", phase: "0", description: "Base URL of the config API (CFG-12a). With the bundled admin this is <admin>/dp." }
+  - { name: APG_ETCD_ENDPOINTS, component: node, type: string, required_when: "source is etcd", phase: "5", description: "Comma-separated etcd client URLs (http:// or https://)." }
+  - { name: APG_ETCD_PREFIX, component: node, type: string, default: /apg/v1/, phase: "5", description: "Key prefix of this gateway's configuration in etcd. Resources live under <prefix>resources/<kind>/<id>." }
+  - { name: APG_ETCD_CA, component: node, type: path, phase: "5", description: "CA bundle that signs the etcd servers' certificates. Without it the system roots are used." }
+  - { name: APG_ETCD_CERT, component: node, type: path, phase: "5", description: "Client certificate for mutual TLS to etcd. Set with APG_ETCD_KEY." }
+  - { name: APG_ETCD_KEY, component: node, type: path, phase: "5", description: "Key for APG_ETCD_CERT." }
+  - { name: APG_ETCD_USERNAME, component: node, type: string, phase: "5", description: "etcd user, when etcd authentication is enabled. Set with APG_ETCD_PASSWORD." }
+  - { name: APG_ETCD_PASSWORD, component: node, type: secret, phase: "5", description: "Password of APG_ETCD_USERNAME." }
   - { name: APG_CONFIG_CLIENT_CERT, component: node, type: path, phase: "2b", description: "Client certificate for mutual TLS to the config API." }
   - { name: APG_CONFIG_CLIENT_KEY, component: node, type: path, phase: "2b", description: "Key for APG_CONFIG_CLIENT_CERT." }
   - { name: APG_CONFIG_CLIENT_CA, component: node, type: path, phase: "2b", description: "CA bundle used to verify the config API." }

@@ -35,6 +35,19 @@
     id: tok123
     revision: 1
     data: { token: tok123, key_authorization: tok123.abc, expires_at: "2026-10-10T12:00:00Z" }
+- name: shard map
+  valid: true
+  event:
+    v: 2
+    kind: shard_map
+    op: upsert
+    id: users
+    workspace_id: default
+    revision: 41
+    data: { name: users, shards: [{ id: s0, range: [0, "0xffffffffffffffff"], epoch: 3, primary: "10.0.1.5:7000" }] }
+- name: shard map without its workspace
+  valid: false
+  event: { v: 2, kind: shard_map, op: upsert, id: users, revision: 1, data: { name: users, shards: [] } }
 - name: unknown fields inside data are allowed (forward compatibility)
   valid: true
   event:

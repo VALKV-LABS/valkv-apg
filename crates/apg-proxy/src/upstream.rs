@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use apg_core::model::{ActiveCheck, Backend, CaCertificate, Certificate, Service};
 use apg_core::resources::Resources;
 use apg_core::schema::Fault;
+use apg_core::shards::CompiledShard;
 use apg_core::snapshot::{ServiceEntry, Snapshot};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -331,6 +332,23 @@ impl Drop for Picked {
     }
 }
 
+/// Every address a partitioned service may send to, as backends: the
+/// primaries and replicas of the shard maps it can reach. Empty for any
+/// other service.
+pub fn partition_backends(snapshot: &Snapshot, entry: &ServiceEntry) -> Vec<Backend> {
+    let Some(partition) = entry.spec.load_balancing.partition.as_ref().filter(|_| entry.spec.load_balancing.strategy == "partition") else { return Vec::new() };
+    let maps: Vec<&Arc<apg_core::shards::CompiledShardMap>> = match &partition.shard_map {
+        Some(reference) => snapshot.shards.find(&entry.workspace_id, reference).into_iter().collect(),
+        None => snapshot.shards.in_workspace(&entry.workspace_id).collect(),
+    };
+    let mut seen = HashSet::new();
+    maps.iter()
+        .flat_map(|m| m.targets())
+        .filter(|t| seen.insert(t.to_string()))
+        .map(|t| Backend { id: String::new(), target: t.to_string(), weight: 1, status: "active".into() })
+        .collect()
+}
+
 // ── DNS (spec UP-5) ──────────────────────────────────────────────────────────
 
 /// Resolved addresses of backend host names. Requests read the cache; a
@@ -541,7 +559,9 @@ impl Upstreams {
                 tracing::warn!(service = %spec.name, "tls.verify is false: the upstream's certificate is not checked");
             }
 
-            let targets: HashSet<&str> = spec.backends.iter().map(|b| b.target.as_str()).collect();
+            // A partitioned service reaches the addresses its shard maps name.
+            let backends: Vec<Backend> = spec.backends.iter().cloned().chain(partition_backends(snapshot, entry)).collect();
+            let targets: HashSet<&str> = backends.iter().map(|b| b.target.as_str()).collect();
             state.backends.retain(|target, _| {
                 let keep = targets.contains(target.as_str());
                 if !keep {
@@ -551,7 +571,7 @@ impl Upstreams {
             });
 
             let active = spec.health_check.active.as_ref().filter(|a| a.enabled && probing);
-            for backend in &spec.backends {
+            for backend in &backends {
                 let bs = state.backend(&backend.target);
                 if let Some((host, _)) = split_target(&backend.target)
                     && host.parse::<IpAddr>().is_err()
@@ -650,6 +670,36 @@ impl Upstreams {
         }
         bs.in_flight.fetch_add(1, Ordering::Relaxed);
         Some(Picked { backend: (*backend).clone(), state: bs.clone() })
+    }
+
+    /// Chooses the backend for one attempt of a partitioned request: the
+    /// shard's primary, or for a read that may use them, a readable replica
+    /// that is healthy. The primary is never passed over: a write has nowhere
+    /// else to go, and sending it to a replica would be worse than failing.
+    pub fn select_partition(&self, snapshot: &Snapshot, service: &ServiceEntry, shard: &CompiledShard, read_from_replica: bool) -> Picked {
+        let state = self.service(service);
+        let passive = &service.spec.health_check.passive;
+        let breaker = passive.enabled && snapshot.flag("circuit_breaker");
+        let now = Instant::now();
+        let open = Duration::from_millis(passive.open_ms);
+        let replica = read_from_replica
+            .then(|| {
+                let usable: Vec<(&str, Arc<BackendState>)> = shard
+                    .replicas
+                    .iter()
+                    .filter(|r| r.readable)
+                    .map(|r| (r.target.as_str(), state.backend(&r.target)))
+                    .filter(|(_, s)| s.healthy() && (!breaker || s.circuit.allows(now, open)))
+                    .collect();
+                (!usable.is_empty()).then(|| usable[state.rotation.fetch_add(1, Ordering::Relaxed) % usable.len()].clone())
+            })
+            .flatten();
+        let (target, bs) = replica.unwrap_or_else(|| (shard.primary.as_str(), state.backend(&shard.primary)));
+        if breaker {
+            bs.circuit.picked(now);
+        }
+        bs.in_flight.fetch_add(1, Ordering::Relaxed);
+        Picked { backend: Backend { id: shard.id.clone(), target: target.to_string(), weight: 1, status: "active".into() }, state: bs }
     }
 
     /// What this node knows about one backend (spec OBS-4).

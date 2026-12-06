@@ -8,10 +8,17 @@ Each process is configured by its environment, read once at start. A variable th
 
 | Variable | Type | Default | Description |
 |---|---|---|---|
-| `APG_CONFIG_SOURCE` | `file`, `api_poll` | `file` | Where the node reads configuration from. An unknown value fails startup. |
+| `APG_CONFIG_SOURCE` | `file`, `api_poll`, `etcd` | `file` | Where the node reads configuration from. An unknown value fails startup. |
 | `APG_CONFIG_FILE` | path | `/etc/apg/apg.yaml` | File or directory of apg.yaml documents. file source only. |
-| `APG_NODE_ID` | string | required when source is api_poll | Stable, non-empty identity of this node. Defaults to the host name in file mode. |
+| `APG_NODE_ID` | string | required when source is api_poll, etcd | Stable, non-empty identity of this node. Defaults to the host name in file mode. |
 | `APG_CONFIG_URL` | url | required when source is api_poll | Base URL of the config API. With the bundled admin this is <admin>/dp. |
+| `APG_ETCD_ENDPOINTS` | string | required when source is etcd | Comma-separated etcd client URLs (http:// or https://). |
+| `APG_ETCD_PREFIX` | string | `/apg/v1/` | Key prefix of this gateway's configuration in etcd. Resources live under <prefix>resources/<kind>/<id>. |
+| `APG_ETCD_CA` | path |  | CA bundle that signs the etcd servers' certificates. Without it the system roots are used. |
+| `APG_ETCD_CERT` | path |  | Client certificate for mutual TLS to etcd. Set with APG_ETCD_KEY. |
+| `APG_ETCD_KEY` | path |  | Key for APG_ETCD_CERT. |
+| `APG_ETCD_USERNAME` | string |  | etcd user, when etcd authentication is enabled. Set with APG_ETCD_PASSWORD. |
+| `APG_ETCD_PASSWORD` | secret |  | Password of APG_ETCD_USERNAME. |
 | `APG_CONFIG_CLIENT_CERT` | path |  | Client certificate for mutual TLS to the config API. |
 | `APG_CONFIG_CLIENT_KEY` | path |  | Key for APG_CONFIG_CLIENT_CERT. |
 | `APG_CONFIG_CLIENT_CA` | path |  | CA bundle used to verify the config API. |

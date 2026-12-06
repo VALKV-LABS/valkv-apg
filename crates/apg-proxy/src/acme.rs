@@ -8,7 +8,8 @@
 //!   coordinates with the rest of the fleet. With a control plane, one node
 //!   takes a lease, publishes the challenge to every node, waits until they
 //!   all hold it, and hands the certificate to the control plane, which
-//!   distributes it. Without one (file mode) the node answers its own
+//!   distributes it. With etcd instead of a control plane, etcd plays that
+//!   part ([`EtcdFleet`]). Without either (file mode) the node answers its own
 //!   challenge and keeps the certificate in its data directory.
 
 use std::collections::HashMap;
@@ -671,11 +672,226 @@ impl Fleet {
     }
 }
 
+/// The name an issued certificate is stored under; the same names the control
+/// plane uses. A wildcard and its parent name are two certificates:
+/// `*.example.com` is `acme-wildcard.example.com`, `example.com` is `acme-example.com`.
+pub fn certificate_name(hostname: &str) -> String {
+    let lower = hostname.to_ascii_lowercase();
+    let name = match lower.strip_prefix("*.") {
+        Some(parent) => format!("acme-wildcard.{parent}"),
+        None => format!("acme-{lower}"),
+    };
+    name.chars().take(128).collect()
+}
+
+/// Certificate coordination through etcd, for a fleet that has no control
+/// plane (`APG_CONFIG_SOURCE=etcd`). Any node behind the load balancer may be
+/// asked for a challenge, so:
+///
+/// - the node that orders a name holds `<prefix>acme/leases/<hostname>`,
+///   created only if absent, under an etcd lease that ends it if the node dies;
+/// - challenges are `acme_challenge` resources, under a lease, which every
+///   node receives through its watch; the issuer waits until every live node
+///   (`<prefix>nodes/`) reports having applied the revision that wrote it;
+/// - the certificate is written as a `certificate` resource whose key is
+///   sealed with the fleet's `APG_SECRET_KEY`, which every node then installs;
+/// - the ACME account is stored once, sealed, and shared.
+pub struct EtcdFleet {
+    pub settings: crate::etcd::EtcdSettings,
+    pub node_id: String,
+    client: tokio::sync::Mutex<Option<etcd_client::Client>>,
+}
+
+/// Seconds a lease on a name lasts while its holder works on it.
+const ETCD_LEASE_SECS: i64 = 600;
+/// Seconds a challenge stays in etcd if the issuer never removes it.
+const ETCD_CHALLENGE_SECS: i64 = 900;
+
+impl EtcdFleet {
+    pub fn new(settings: crate::etcd::EtcdSettings, node_id: String) -> Self {
+        Self { settings, node_id, client: tokio::sync::Mutex::new(None) }
+    }
+
+    async fn client(&self) -> anyhow::Result<etcd_client::Client> {
+        let mut held = self.client.lock().await;
+        if let Some(client) = held.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = self.settings.connect().await?;
+        *held = Some(client.clone());
+        Ok(client)
+    }
+
+    /// Runs one etcd operation; on failure the connection is opened afresh next time.
+    async fn with<T, F, Fut>(&self, f: F) -> anyhow::Result<T>
+    where
+        F: FnOnce(etcd_client::Client) -> Fut,
+        Fut: std::future::Future<Output = Result<T, etcd_client::Error>>,
+    {
+        let client = self.client().await?;
+        match f(client).await {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                *self.client.lock().await = None;
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Takes the lease for a hostname. `None` when another node holds it.
+    async fn lease(&self, hostname: &str) -> anyhow::Result<Option<String>> {
+        use etcd_client::{Compare, CompareOp, PutOptions, Txn, TxnOp};
+        let lease_id = uuid::Uuid::now_v7().to_string();
+        let key = self.settings.acme_lease_key(hostname);
+        let value = json!({ "node_id": self.node_id, "lease_id": lease_id }).to_string();
+        let granted = self.with(|mut c| async move { c.lease_grant(ETCD_LEASE_SECS, None).await }).await?.id();
+        let txn = Txn::new()
+            .when(vec![Compare::create_revision(key.clone(), CompareOp::Equal, 0)])
+            .and_then(vec![TxnOp::put(key, value, Some(PutOptions::new().with_lease(granted)))]);
+        let taken = self.with(|mut c| async move { c.txn(txn).await }).await?.succeeded();
+        if !taken {
+            let _ = self.with(|mut c| async move { c.lease_revoke(granted).await }).await;
+        }
+        Ok(taken.then_some(lease_id))
+    }
+
+    /// Gives the lease back, if this node still holds it. A non-zero `hold`
+    /// keeps it that much longer, so no other node orders the name before
+    /// this node's next try is due.
+    async fn release(&self, hostname: &str, lease_id: &str, hold: Duration) {
+        use etcd_client::{Compare, CompareOp, PutOptions, Txn, TxnOp};
+        let key = self.settings.acme_lease_key(hostname);
+        let outcome: anyhow::Result<()> = async {
+            let found = self.with(|mut c| {
+                let key = key.clone();
+                async move { c.get(key, None).await }
+            })
+            .await?;
+            let Some(kv) = found.kvs().first() else { return Ok(()) };
+            let held: Value = serde_json::from_slice(kv.value()).unwrap_or_default();
+            if held.get("lease_id").and_then(Value::as_str) != Some(lease_id) {
+                return Ok(());
+            }
+            // Only if nobody changed it since it was read.
+            let unchanged = Compare::mod_revision(key.clone(), CompareOp::Equal, kv.mod_revision());
+            let then = if hold.is_zero() {
+                TxnOp::delete(key.clone(), None)
+            } else {
+                let secs = hold.as_secs().clamp(1, 7 * 86_400) as i64;
+                let granted = self.with(|mut c| async move { c.lease_grant(secs, None).await }).await?.id();
+                TxnOp::put(key.clone(), kv.value().to_vec(), Some(PutOptions::new().with_lease(granted)))
+            };
+            let txn = Txn::new().when(vec![unchanged]).and_then(vec![then]);
+            self.with(|mut c| async move { c.txn(txn).await }).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = outcome {
+            tracing::warn!(%hostname, error = %e, "the certificate lease could not be given back; it ends with its etcd lease");
+        }
+    }
+
+    /// Writes the certificate where every node installs it from, then gives the lease back.
+    async fn publish(&self, gateway: &Gateway, secrets: &SecretBox, hostname: &str, lease_id: &str, issued: &Issued) -> anyhow::Result<()> {
+        let id = certificate_name(hostname);
+        let snapshot = gateway.snapshot();
+        let bare = hostname.trim_start_matches("*.");
+        // The certificate belongs to the workspace that owns the name; a base domain's wildcard to the system workspace.
+        let workspace = snapshot.host_owner(&hostname.to_ascii_lowercase()).or_else(|| snapshot.host_owner(bare)).or_else(|| snapshot.system_workspace()).map(str::to_string);
+        let data = json!({
+            "name": id,
+            "cert_pem": issued.cert_pem,
+            "key_ciphertext": secrets.seal(issued.key_pem.as_bytes(), &format!("certificate:{id}")),
+            "source": "acme",
+        });
+        let key = self.settings.resource_key("certificate", &id);
+        let value = crate::etcd::resource_value(workspace.as_deref(), &data);
+        self.with(|mut c| async move { c.put(key, value, None).await }).await?;
+        self.release(hostname, lease_id, Duration::ZERO).await;
+        Ok(())
+    }
+
+    /// Publishes an HTTP-01 answer to every node. Returns the etcd revision that wrote it.
+    async fn present(&self, token: &str, key_authorization: &str) -> anyhow::Result<u64> {
+        use etcd_client::PutOptions;
+        let expires = crate::source_api::chrono_now_plus(ETCD_CHALLENGE_SECS as u64);
+        let granted = self.with(|mut c| async move { c.lease_grant(ETCD_CHALLENGE_SECS, None).await }).await?.id();
+        let key = self.settings.resource_key("acme_challenge", token);
+        let value = crate::etcd::resource_value(None, &json!({ "token": token, "key_authorization": key_authorization, "expires_at": expires }));
+        let put = self.with(|mut c| async move { c.put(key, value, Some(PutOptions::new().with_lease(granted))).await }).await?;
+        put.header().map(|h| h.revision().max(0) as u64).ok_or_else(|| anyhow::anyhow!("etcd answered without a revision"))
+    }
+
+    async fn withdraw(&self, token: &str) {
+        let key = self.settings.resource_key("acme_challenge", token);
+        let _ = self.with(|mut c| async move { c.delete(key, None).await }).await;
+    }
+
+    /// True when every live node has applied revision `seq`.
+    async fn every_node_applied(&self, seq: u64) -> anyhow::Result<bool> {
+        let mut client = self.client().await?;
+        let applied = crate::source_etcd::applied_by_node(&mut client, &self.settings).await?;
+        Ok(applied.iter().all(|(_, at)| *at >= seq))
+    }
+
+    /// The fleet's account for this directory, creating it if nobody has yet.
+    /// Two nodes racing to register end up sharing whichever was stored first.
+    async fn account(&self, http: reqwest::Client, settings: &Settings, email: &str, secrets: &SecretBox) -> anyhow::Result<Client> {
+        use etcd_client::{Compare, CompareOp, Txn, TxnOp};
+        let aad = format!("acme_account:{}", settings.directory_url);
+        let key = self.settings.acme_account_key(&settings.directory_url);
+        let stored = || {
+            let key = key.clone();
+            async move { self.with(|mut c| async move { c.get(key, None).await }).await }
+        };
+        let open = |sealed: &[u8]| -> anyhow::Result<Credentials> {
+            let sealed = std::str::from_utf8(sealed)?;
+            Ok(serde_json::from_slice(&secrets.open(sealed, &aad).map_err(|e| anyhow::anyhow!("the stored ACME account: {e}"))?)?)
+        };
+        if let Some(kv) = stored().await?.kvs().first() {
+            return Client::with_credentials(http, &open(kv.value())?).await;
+        }
+        let fresh = Client::register(http.clone(), &settings.directory_url, email).await?;
+        let sealed = secrets.seal(&serde_json::to_vec(&fresh.credentials()?)?, &aad);
+        let txn = Txn::new().when(vec![Compare::create_revision(key.clone(), CompareOp::Equal, 0)]).and_then(vec![TxnOp::put(key.clone(), sealed, None)]);
+        self.with(|mut c| async move { c.txn(txn).await }).await?;
+        let winner = stored().await?;
+        let winner = open(winner.kvs().first().ok_or_else(|| anyhow::anyhow!("the ACME account vanished from etcd"))?.value())?;
+        if winner == fresh.credentials()? { Ok(fresh) } else { Client::with_credentials(http, &winner).await }
+    }
+}
+
 /// Where issuance state lives and who else has to know about a challenge.
 pub enum Coordination {
     /// File mode: this node alone (spec TLS-12).
     Local { data_dir: PathBuf },
     Fleet(Fleet),
+    /// No control plane, a fleet sharing one etcd.
+    Etcd(Box<EtcdFleet>),
+}
+
+impl Coordination {
+    fn is_fleet(&self) -> bool {
+        !matches!(self, Self::Local { .. })
+    }
+}
+
+/// Waits until this node and every other live node hold what was written at `seq`.
+async fn wait_for_fleet<F, Fut>(gateway: &Gateway, seq: u64, every_node_applied: F) -> anyhow::Result<()>
+where
+    F: Fn(u64) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<bool>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        if gateway.applied_seq() >= seq && every_node_applied(seq).await? {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            anyhow::bail!("not every node received the challenge within 90 seconds");
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
 }
 
 struct ManagerSolver<'a> {
@@ -705,16 +921,11 @@ impl Solver for ManagerSolver<'_> {
                     anyhow::bail!("the control plane answered {} to the challenge", res.status());
                 }
                 let seq = res.json::<Value>().await?.get("seq").and_then(Value::as_u64).ok_or_else(|| anyhow::anyhow!("the control plane returned no sequence number for the challenge"))?;
-                let deadline = Instant::now() + Duration::from_secs(90);
-                loop {
-                    if m.gateway.applied_seq() >= seq && fleet.every_node_applied(seq).await? {
-                        return Ok(());
-                    }
-                    if Instant::now() > deadline {
-                        anyhow::bail!("not every node received the challenge within 90 seconds");
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
+                wait_for_fleet(&m.gateway, seq, |seq| fleet.every_node_applied(seq)).await
+            }
+            (Challenge::Http { token, key_authorization }, Coordination::Etcd(fleet)) => {
+                let seq = fleet.present(token, key_authorization).await?;
+                wait_for_fleet(&m.gateway, seq, |seq| fleet.every_node_applied(seq)).await
             }
         }
     }
@@ -733,6 +944,7 @@ impl Solver for ManagerSolver<'_> {
             (Challenge::Http { token, .. }, Coordination::Fleet(fleet)) => {
                 let _ = fleet.request(reqwest::Method::DELETE, &format!("/acme/challenges/{token}")).send().await;
             }
+            (Challenge::Http { token, .. }, Coordination::Etcd(fleet)) => fleet.withdraw(token).await,
         }
     }
 }
@@ -892,7 +1104,8 @@ impl Manager {
         if self.settings.email.is_none() {
             return Some("APG_ACME_EMAIL is not set");
         }
-        if matches!(self.coordination, Coordination::Fleet(_)) && self.secrets.is_none() {
+        // Keys travel to the other nodes sealed with the fleet's key.
+        if self.coordination.is_fleet() && self.secrets.is_none() {
             return Some("APG_SECRET_KEY is not set on this node");
         }
         None
@@ -929,6 +1142,21 @@ impl Manager {
                 let result = attempt.await;
                 if let Err(failure) = &result {
                     // Held for as long as this node will wait, so the backoff is the fleet's, not just this node's.
+                    fleet.release(&host.hostname, &lease, wait_after(failures, failure.retry_after(), now_unix())).await;
+                }
+                result.map(|()| true)
+            }
+            Coordination::Etcd(fleet) => {
+                let Some(lease) = fleet.lease(&host.hostname).await.stage("lease")? else { return Ok(false) };
+                let secrets = self.secrets.as_ref().expect("checked by blocked()");
+                let attempt = async {
+                    let client = fleet.account(self.http.clone(), &self.settings, &email, secrets).await.stage("account")?;
+                    let issued = client.issue(&host.hostname, host.dns01, &solver).await?;
+                    // Every node, this one included, installs it from its watch.
+                    fleet.publish(&self.gateway, secrets, &host.hostname, &lease, &issued).await.stage("publish")
+                };
+                let result = attempt.await;
+                if let Err(failure) = &result {
                     fleet.release(&host.hostname, &lease, wait_after(failures, failure.retry_after(), now_unix())).await;
                 }
                 result.map(|()| true)
@@ -983,7 +1211,7 @@ impl Manager {
                         Ok(true) => {
                             metrics::ACME_ISSUANCES.inc();
                             tracing::info!(hostname = %host.hostname, "certificate issued");
-                            // With a control plane the certificate comes back through the changelog; give it a moment.
+                            // From a fleet the certificate comes back through the config source; give it a moment.
                             retry.insert(host.hostname.clone(), (0, Instant::now() + Duration::from_secs(30)));
                         }
                         Ok(false) => {
@@ -1250,5 +1478,64 @@ mod tests {
         assert_eq!(sealed.load_issued(), 1);
         assert!(tls.covers("kept.example.com"));
         assert_eq!(sealed.blocked(), Some("APG_ACME_EMAIL is not set"));
+    }
+
+    /// The etcd fleet's primitives against a real etcd (see `source_etcd::tests`).
+    #[tokio::test]
+    async fn an_etcd_fleet_shares_one_lease_per_name_and_publishes_through_resources() {
+        use crate::source_etcd::tests::{endpoint, settings};
+        let Some(endpoint) = endpoint() else { return };
+        let s = settings(&endpoint, "acme");
+        let (a, b) = (EtcdFleet::new(s.clone(), "a".into()), EtcdFleet::new(s.clone(), "b".into()));
+        let mut client = s.connect().await.unwrap();
+
+        // One node at a time orders a name.
+        let lease = a.lease("api.example.com").await.unwrap().expect("a takes the free lease");
+        assert!(b.lease("api.example.com").await.unwrap().is_none(), "b is kept out while a holds it");
+        assert!(b.lease("other.example.com").await.unwrap().is_some(), "leases are per name");
+        // Releasing someone else's lease does nothing.
+        b.release("api.example.com", "not-the-lease", Duration::ZERO).await;
+        assert!(b.lease("api.example.com").await.unwrap().is_none());
+        // A hold keeps others out until the next try is due.
+        a.release("api.example.com", &lease, Duration::from_secs(60)).await;
+        assert!(b.lease("api.example.com").await.unwrap().is_none(), "held after a failure");
+        let lease = a.lease("ws.example.com").await.unwrap().unwrap();
+        a.release("ws.example.com", &lease, Duration::ZERO).await;
+        assert!(b.lease("ws.example.com").await.unwrap().is_some(), "free after a plain release");
+
+        // HTTP-01 answers are resources every node applies, withdrawn after.
+        let revision = a.present("tok", "tok.thumb").await.unwrap();
+        assert!(revision > 0);
+        let stored = client.get(s.resource_key("acme_challenge", "tok"), None).await.unwrap();
+        let kv = stored.kvs().first().expect("the challenge is stored");
+        assert_ne!(kv.lease(), 0, "under a lease, so a crashed node's answer expires");
+        let value: Value = serde_json::from_slice(kv.value()).unwrap();
+        assert_eq!(value["data"]["key_authorization"], "tok.thumb");
+        a.withdraw("tok").await;
+        assert!(client.get(s.resource_key("acme_challenge", "tok"), None).await.unwrap().kvs().is_empty());
+
+        // Every live node must have applied a revision before the CA is told to look.
+        client.put(format!("{}a", s.nodes_prefix()), json!({ "applied_seq": 10 }).to_string(), None).await.unwrap();
+        client.put(format!("{}b", s.nodes_prefix()), json!({ "applied_seq": 7 }).to_string(), None).await.unwrap();
+        assert!(a.every_node_applied(7).await.unwrap());
+        assert!(!a.every_node_applied(8).await.unwrap());
+
+        // The certificate goes where every node reads it, its key sealed.
+        let gateway = Gateway::new("n".into(), "etcd", 30);
+        let mut r = apg_core::resources::Resources::new();
+        r.apply(&apg_core::model::ChangeEvent::upsert("workspace", "w", None, json!({ "name": "default", "slug": "default", "system": true })));
+        gateway.install(&r, 1);
+        let secrets = SecretBox::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=", None).unwrap();
+        let lease = b.lease("new.example.com").await.unwrap().unwrap();
+        let issued = Issued { cert_pem: "CERT".into(), key_pem: "KEY".into() };
+        b.publish(&gateway, &secrets, "new.example.com", &lease, &issued).await.unwrap();
+        let stored = client.get(s.resource_key("certificate", "acme-new.example.com"), None).await.unwrap();
+        let value: Value = serde_json::from_slice(stored.kvs()[0].value()).unwrap();
+        assert_eq!((value["workspace_id"].as_str(), value["data"]["cert_pem"].as_str(), value["data"]["source"].as_str()), (Some("w"), Some("CERT"), Some("acme")));
+        let opened = secrets.open(value["data"]["key_ciphertext"].as_str().unwrap(), "certificate:acme-new.example.com").unwrap();
+        assert_eq!(opened, b"KEY");
+        assert!(a.lease("new.example.com").await.unwrap().is_some(), "publishing gives the lease back");
+
+        let _ = client.delete(s.prefix.clone(), Some(etcd_client::DeleteOptions::new().with_prefix())).await;
     }
 }

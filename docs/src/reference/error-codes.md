@@ -15,12 +15,14 @@ The body can be replaced per code, for a route or for every route, with `error_r
 | Status | Code | Message |
 |---|---|---|
 | 400 | `BAD_REQUEST` | the request has no Host; the request path is not valid |
+| 400 | `PARTITION_KEY_REQUIRED` | the request carries no partition key; the request body is not JSON, so it carries no partition key |
 | 401 | `UNAUTHENTICATED` | authentication is required; the credential presented is not valid |
 | 403 | `FORBIDDEN` | this consumer is not allowed here |
 | 403 | `IP_FORBIDDEN` | this client address is not allowed |
 | 403 | `WORKSPACE_SUSPENDED` | this workspace is suspended |
 | 404 | `NO_ROUTE` | no route matches this request |
-| 413 | `PAYLOAD_TOO_LARGE` | the request body is larger than this route accepts |
+| 404 | `SHARD_MAP_NOT_FOUND` | no shard map has the name this request gives |
+| 413 | `PAYLOAD_TOO_LARGE` | the request body is too large to find its partition key in; the request body is larger than this route accepts |
 | 429 | `BANDWIDTH_LIMIT_EXCEEDED` | bandwidth limit exceeded |
 | 429 | `CONCURRENCY_LIMITED` | too many requests in progress |
 | 429 | `QUOTA_EXCEEDED` | the quota for this period is used up |
@@ -29,6 +31,7 @@ The body can be replaced per code, for a route or for every route, with `error_r
 | 502 | `UPSTREAM_ERROR` | the upstream could not be reached or answered invalidly |
 | 503 | `AUTH_UNAVAILABLE` | authentication is temporarily unavailable |
 | 503 | `NO_HEALTHY_BACKEND` | no upstream is available for this route |
+| 503 | `NO_SHARD` | no shard serves this partition key |
 | 504 | `UPSTREAM_TIMEOUT` | the upstream did not answer in time |
 
 ## The Admin API

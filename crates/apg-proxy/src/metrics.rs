@@ -111,6 +111,15 @@ pub static UPSTREAM_FAIL_OPEN: LazyLock<IntCounter> = LazyLock::new(|| {
     register_int_counter!("apg_upstream_fail_open_total", "Requests sent to a backend although every backend's circuit was open.").unwrap()
 });
 
+pub static PARTITION_FAILOVERS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    register_int_counter_vec!(
+        "apg_partition_failovers_total",
+        "Answers or connection failures that said a shard's primary had moved, by what the node did: retried (sent to the new primary), unchanged (the shard map did not move in time) or exhausted (no failover left).",
+        &["workspace", "service", "outcome"]
+    )
+    .unwrap()
+});
+
 pub static UPSTREAM_RETRIES: LazyLock<IntCounterVec> = LazyLock::new(|| {
     register_int_counter_vec!("apg_upstream_retries_total", "Attempts made after a failed first attempt.", &["workspace", "service"]).unwrap()
 });
@@ -189,6 +198,7 @@ pub fn init() {
     }
     LazyLock::force(&UPSTREAM_FAIL_OPEN);
     LazyLock::force(&UPSTREAM_RETRIES);
+    LazyLock::force(&PARTITION_FAILOVERS);
     LazyLock::force(&BACKEND_HEALTHY);
     LazyLock::force(&BACKEND_CIRCUIT_OPEN);
     LazyLock::force(&DNS_FAILURES);
