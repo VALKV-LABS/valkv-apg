@@ -14,6 +14,7 @@ use crate::model::{BaseDomain, Domain, ErrorResponseSpec, Plugin, Rewrite, Route
 use crate::consumers::ConsumerIndex;
 use crate::path::prefix_matches;
 use crate::plugins::PluginIndex;
+use crate::shards::ShardIndex;
 use crate::resources::Resources;
 use crate::template::Template;
 
@@ -437,6 +438,8 @@ pub struct Snapshot {
     acme_hosts: Vec<AcmeHost>,
     pub plugins: PluginIndex,
     pub consumers: ConsumerIndex,
+    /// Shard maps, for services that route by partition key.
+    pub shards: ShardIndex,
     flags: HashMap<String, bool>,
     error_responses: HashMap<String, CompiledErrorResponse>,
     pub identity_headers: bool,
@@ -560,6 +563,9 @@ impl Snapshot {
         let (consumers, undecodable) = ConsumerIndex::build(resources);
         snap.consumers = consumers;
         snap.report.undecodable += undecodable;
+        let (shards, unusable) = ShardIndex::build(resources);
+        snap.shards = shards;
+        snap.report.undecodable += unusable;
 
         for (id, s) in resources.kind("service") {
             let (Ok(spec), Some(ws)) = (serde_json::from_value::<Service>(s.data.clone()), &s.workspace_id) else {
@@ -859,6 +865,11 @@ impl Snapshot {
     /// True when the workspace exists and is suspended (spec §4.2).
     pub fn is_suspended(&self, workspace_id: &str) -> bool {
         self.workspaces.get(workspace_id).is_some_and(|w| w.spec.status == "suspended")
+    }
+
+    /// The id of the system workspace, when there is one.
+    pub fn system_workspace(&self) -> Option<&str> {
+        self.system_workspace.as_deref()
     }
 
     pub fn workspace_slug(&self, workspace_id: &str) -> Option<&str> {

@@ -323,7 +323,7 @@ out.set("docs/src/reference/plugins/index.md", [
 {
   const node = new Map();
   for (const file of readdirSync(join(root, "crates/apg-proxy/src")).filter((f) => f.endsWith(".rs"))) {
-    for (const m of read(`crates/apg-proxy/src/${file}`).matchAll(/(?:respond_error\(session, ctx, |Deny \{ status: |const [A-Z_]+: \(u16, &str, &str\) = \()(\d{3}), (?:code: )?"([A-Z_]+)", (?:message: )?"([^"]+)"/g)) {
+    for (const m of read(`crates/apg-proxy/src/${file}`).matchAll(/(?:respond_error\(session, ctx, |Deny \{ status: |const [A-Z_]+: (?:\(u16, &str, &str\)|Refusal) = \()(\d{3}), (?:code: )?"([A-Z_]+)", (?:message: )?"([^"]+)"/g)) {
       const key = `${m[1]} ${m[2]}`;
       node.set(key, [...new Set([...(node.get(key) ?? []), m[3]])]);
     }

@@ -1,7 +1,7 @@
 //! Applies changes from a control plane: to memory, to the local cache, and
 //! then to the live snapshot.
 //!
-//! Shared by the `api_poll` and `db_tail` sources. Both hand it the same rows,
+//! Shared by the `api_poll`, `etcd` and `db_tail` sources. Both hand it the same rows,
 //! so both resume from the same checkpoint and behave the same (spec ARC-1).
 
 use std::sync::Arc;
@@ -21,6 +21,9 @@ struct State {
     seq: u64,
     cluster_id: Option<String>,
 }
+
+/// Kinds no certificate or TLS policy depends on.
+const NOT_TLS: &[&str] = &["shard_map", "acme_challenge"];
 
 pub struct Applier {
     gateway: Arc<Gateway>,
@@ -83,7 +86,9 @@ impl Applier {
     pub fn apply_batch(&self, rows: &[(u64, Value)]) -> anyhow::Result<()> {
         let Some(&(last, _)) = rows.last() else { return Ok(()) };
         let mut state = self.state.lock();
-        let mut changed = false;
+        // Certificates are reloaded only when something they depend on changed:
+        // a shard map's change of primary must not wait on that.
+        let mut tls_changed = false;
         for (seq, raw) in rows {
             let event = serde_json::from_value::<ChangeEvent>(raw.clone()).ok();
             let outcome = match &event {
@@ -92,7 +97,7 @@ impl Applier {
             };
             match (outcome, &event) {
                 (Applied::Changed, Some(e)) => {
-                    changed = true;
+                    tls_changed |= !NOT_TLS.contains(&e.kind.as_str());
                     self.cache.record(*seq, e)?;
                 }
                 (Applied::Skipped(reason), _) => {
@@ -104,7 +109,7 @@ impl Applier {
             }
         }
         state.seq = last;
-        if changed {
+        if tls_changed {
             self.tls.install(&state.resources, &|p| std::fs::read(p));
         }
         // Install even when nothing changed, so the applied position is visible.

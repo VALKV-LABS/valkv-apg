@@ -17,3 +17,5 @@ hex.workspace        = true
 regex      = "1"
 serde_yaml = "0.9"
 jsonschema = { version = "0.58", default-features = false }
+# The partition-key hash. Fixed for ever: storage systems place data with the same function.
+xxhash-rust = { version = "0.8", features = ["xxh3"] }

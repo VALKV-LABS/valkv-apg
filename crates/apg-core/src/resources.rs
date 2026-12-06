@@ -103,7 +103,7 @@ impl Resources {
     /// referenced before what refers to it. Used to persist and reload state.
     pub fn to_events(&self) -> Vec<ChangeEvent> {
         const ORDER: &[&str] = &[
-            "setting", "flag", "workspace", "ca_certificate", "certificate", "domain", "service", "route",
+            "setting", "flag", "workspace", "ca_certificate", "certificate", "domain", "shard_map", "service", "route",
             "consumer", "credential", "wasm_module", "plugin", "acme_challenge",
         ];
         let mut out = Vec::new();

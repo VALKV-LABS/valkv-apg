@@ -2,6 +2,7 @@
 //!
 //! * [`model`]: the resources a node receives and the changelog event that carries them.
 //! * [`resources`]: the idempotent apply path every config source feeds (spec ARC-1, CFG-4, CFG-5).
+//! * [`shards`]: shard maps, for routing by partition key.
 //! * [`snapshot`]: an immutable, indexed view built from the resources; what a request is matched against.
 //! * [`path`]: request path normalisation (spec RT-3).
 //! * [`plugins`]: which plugin instance applies to a request (spec PL-1).
@@ -19,5 +20,6 @@ pub mod path;
 pub mod plugins;
 pub mod resources;
 pub mod schema;
+pub mod shards;
 pub mod snapshot;
 pub mod template;

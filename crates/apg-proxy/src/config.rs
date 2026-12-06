@@ -20,6 +20,7 @@ pub const READ_VARIABLES: &[&str] = &[
     "APG_ACME_DNS_PROPAGATION_SECS", "APG_ACME_INSECURE_DIRECTORY", "APG_TEMPLATE_ENV_ALLOW", "APG_CACHE_MEMORY_BYTES",
     "APG_USAGE_FLUSH_INTERVAL_SECS", "APG_USAGE_BY_CONSUMER", "APG_USAGE_SINK", "APG_METRICS_MAX_SERIES", "APG_METRICS_WORKSPACE_LABEL",
     "APG_LOG_REDACT_QUERY", "APG_OTLP_ENDPOINT", "APG_TRACE_SAMPLE_RATIO",
+    "APG_ETCD_ENDPOINTS", "APG_ETCD_PREFIX", "APG_ETCD_CA", "APG_ETCD_CERT", "APG_ETCD_KEY", "APG_ETCD_USERNAME", "APG_ETCD_PASSWORD",
 ];
 
 /// Where the node reads configuration from (spec §2.2).
@@ -27,6 +28,19 @@ pub const READ_VARIABLES: &[&str] = &[
 pub enum ConfigSource {
     File,
     ApiPoll,
+    /// An etcd cluster: a snapshot of a key prefix, then a watch on it.
+    Etcd,
+}
+
+impl ConfigSource {
+    /// The name `APG_CONFIG_SOURCE` takes, as reported in `/status` and logs.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::ApiPoll => "api_poll",
+            Self::Etcd => "etcd",
+        }
+    }
 }
 
 /// Settings of the `api_poll` source.
@@ -76,6 +90,8 @@ pub struct Config {
     pub stub_upstream: bool,
     /// Present exactly when `source` is `ApiPoll`.
     pub api_poll: Option<ApiPoll>,
+    /// Present exactly when `source` is `Etcd`.
+    pub etcd: Option<crate::etcd::EtcdSettings>,
     pub upstream: crate::upstream::Settings,
     /// Opens keys sealed by the control plane. `None` when no secret key is configured.
     pub secrets: Option<std::sync::Arc<crate::secrets::SecretBox>>,
@@ -89,7 +105,7 @@ pub struct Config {
     /// Length of a usage window, and whether usage is kept per consumer.
     pub usage_interval_secs: u64,
     pub usage_by_consumer: bool,
-    /// File mode: where usage windows are written, if anywhere.
+    /// File and etcd modes: where usage windows are written, if anywhere.
     pub usage_file: Option<String>,
     pub metrics_max_series: usize,
 }
@@ -144,12 +160,13 @@ impl Config {
     /// Builds a configuration from a variable lookup. `hostname` supplies the default node id.
     pub fn from_lookup(env: Lookup<'_>, hostname: &dyn Fn() -> Option<String>) -> anyhow::Result<Self> {
         let source = get(env, "APG_CONFIG_SOURCE").unwrap_or_else(|| "file".into());
-        let source = match one_of("APG_CONFIG_SOURCE", &source, &["file", "api_poll", "db_tail"])? {
+        let source = match one_of("APG_CONFIG_SOURCE", &source, &["file", "api_poll", "etcd", "db_tail"])? {
             "file" => ConfigSource::File,
             "api_poll" => ConfigSource::ApiPoll,
+            "etcd" => ConfigSource::Etcd,
             // Refuse rather than fall back: starting in a mode the operator did not choose
             // is not something to discover from a routing outage.
-            other => anyhow::bail!("APG_CONFIG_SOURCE={other} is not available in this build yet; use 'file' or 'api_poll'"),
+            other => anyhow::bail!("APG_CONFIG_SOURCE={other} is not available in this build yet; use 'file', 'api_poll' or 'etcd'"),
         };
 
         let number = |key: &str, default: u64, min: u64, max: u64| -> anyhow::Result<u64> {
@@ -181,11 +198,46 @@ impl Config {
         } else {
             None
         };
-        // In the database modes the node id names this node to the control plane,
-        // so it must be chosen, not guessed: two nodes sharing a guessed id would
-        // overwrite each other's status.
-        if api_poll.is_some() && get(env, "APG_NODE_ID").is_none() {
-            anyhow::bail!("APG_NODE_ID is required when APG_CONFIG_SOURCE=api_poll");
+        let etcd = if source == ConfigSource::Etcd {
+            let endpoints: Vec<String> = get(env, "APG_ETCD_ENDPOINTS")
+                .ok_or_else(|| anyhow::anyhow!("APG_ETCD_ENDPOINTS is required when APG_CONFIG_SOURCE=etcd"))?
+                .split(',')
+                .map(|e| e.trim().to_string())
+                .filter(|e| !e.is_empty())
+                .collect();
+            if let Some(bad) = endpoints.iter().find(|e| !(e.starts_with("http://") || e.starts_with("https://"))) {
+                anyhow::bail!("APG_ETCD_ENDPOINTS: each endpoint must start with http:// or https://; got '{bad}'");
+            }
+            let prefix = get(env, "APG_ETCD_PREFIX").unwrap_or_else(|| "/apg/v1/".into());
+            if !prefix.starts_with('/') {
+                anyhow::bail!("APG_ETCD_PREFIX must start with '/'; got '{prefix}'");
+            }
+            let client_identity = match (get(env, "APG_ETCD_CERT"), get(env, "APG_ETCD_KEY")) {
+                (Some(c), Some(k)) => Some((c, k)),
+                (None, None) => None,
+                _ => anyhow::bail!("APG_ETCD_CERT and APG_ETCD_KEY must be set together"),
+            };
+            let user = match (get(env, "APG_ETCD_USERNAME"), get(env, "APG_ETCD_PASSWORD")) {
+                (Some(u), Some(p)) => Some((u, p)),
+                (None, None) => None,
+                _ => anyhow::bail!("APG_ETCD_USERNAME and APG_ETCD_PASSWORD must be set together"),
+            };
+            Some(crate::etcd::EtcdSettings {
+                // One trailing slash, so `<prefix>resources/` is always a key path.
+                prefix: format!("{}/", prefix.trim_end_matches('/')),
+                endpoints,
+                ca_file: get(env, "APG_ETCD_CA"),
+                client_identity,
+                user,
+            })
+        } else {
+            None
+        };
+        // With a shared config source the node id names this node to the rest of
+        // the fleet, so it must be chosen, not guessed: two nodes sharing a
+        // guessed id would overwrite each other's status.
+        if source != ConfigSource::File && get(env, "APG_NODE_ID").is_none() {
+            anyhow::bail!("APG_NODE_ID is required when APG_CONFIG_SOURCE={}", source.name());
         }
 
         let http_mode = match one_of("APG_HTTP_MODE", &get(env, "APG_HTTP_MODE").unwrap_or_else(|| "redirect".into()), &["redirect", "proxy"])? {
@@ -306,6 +358,7 @@ impl Config {
             shutdown_grace_secs,
             stub_upstream,
             api_poll,
+            etcd,
             upstream: crate::upstream::Settings {
                 dns_refresh: std::time::Duration::from_secs(number("APG_DNS_REFRESH_SECS", 30, 5, 300)?),
                 backend_allow: parse_cidr_list(&get(env, "APG_BACKEND_ALLOW_CIDRS").unwrap_or_default()).map_err(|e| anyhow::anyhow!("APG_BACKEND_ALLOW_CIDRS: {e}"))?,
@@ -359,6 +412,7 @@ mod tests {
     fn unknown_or_unbuilt_sources_refuse_to_start() {
         assert!(err(&[("APG_CONFIG_SOURCE", "tail")]).contains("must be one of"));
         assert!(err(&[("APG_CONFIG_SOURCE", "db_tail")]).contains("not available in this build"));
+        assert_eq!(load(&[("APG_CONFIG_SOURCE", "Etcd"), ("APG_ETCD_ENDPOINTS", "http://e:2379"), ("APG_NODE_ID", "n")]).unwrap().source, ConfigSource::Etcd);
         assert_eq!(load(&[("APG_CONFIG_SOURCE", "FILE")]).unwrap().source, ConfigSource::File);
     }
 
@@ -385,6 +439,40 @@ mod tests {
         assert!(err(&half).contains("together"));
         // settings of another source are ignored, not required
         assert!(load(&[("APG_CONFIG_URL", "http://a/dp")]).unwrap().api_poll.is_none());
+    }
+
+    #[test]
+    fn etcd_needs_endpoints_and_a_chosen_node_id() {
+        let base = [("APG_CONFIG_SOURCE", "etcd"), ("APG_ETCD_ENDPOINTS", "https://10.0.1.10:2379, https://10.0.2.10:2379,"), ("APG_NODE_ID", "node-a")];
+        let c = load(&base).unwrap();
+        let e = c.etcd.clone().unwrap();
+        assert_eq!(e.endpoints, ["https://10.0.1.10:2379", "https://10.0.2.10:2379"]);
+        assert_eq!(e.prefix, "/apg/v1/");
+        assert!(e.ca_file.is_none() && e.client_identity.is_none() && e.user.is_none());
+        assert!(c.api_poll.is_none());
+        assert_eq!(c.stale_after_secs(), 30);
+
+        let mut more = base.to_vec();
+        more.extend([("APG_ETCD_PREFIX", "/shards/gw"), ("APG_ETCD_CA", "/ca.pem"), ("APG_ETCD_CERT", "/c.pem"), ("APG_ETCD_KEY", "/k.pem"), ("APG_ETCD_USERNAME", "apg"), ("APG_ETCD_PASSWORD", "secret")]);
+        let e = load(&more).unwrap().etcd.unwrap();
+        assert_eq!((e.prefix.as_str(), e.ca_file.as_deref(), e.user.as_ref().map(|u| u.0.as_str())), ("/shards/gw/", Some("/ca.pem"), Some("apg")));
+        // The password never shows up in debug output.
+        assert!(!format!("{e:?}").contains("secret"));
+
+        assert!(err(&[("APG_CONFIG_SOURCE", "etcd"), ("APG_NODE_ID", "n")]).contains("APG_ETCD_ENDPOINTS is required"));
+        assert!(err(&[("APG_CONFIG_SOURCE", "etcd"), ("APG_ETCD_ENDPOINTS", "http://e:2379")]).contains("APG_NODE_ID is required when APG_CONFIG_SOURCE=etcd"));
+        assert!(err(&[("APG_CONFIG_SOURCE", "etcd"), ("APG_ETCD_ENDPOINTS", "e:2379"), ("APG_NODE_ID", "n")]).contains("http://"));
+        let mut bad = base.to_vec();
+        bad.push(("APG_ETCD_PREFIX", "apg"));
+        assert!(err(&bad).contains("APG_ETCD_PREFIX"));
+        let mut half = base.to_vec();
+        half.push(("APG_ETCD_CERT", "/c.pem"));
+        assert!(err(&half).contains("together"));
+        let mut half = base.to_vec();
+        half.push(("APG_ETCD_USERNAME", "apg"));
+        assert!(err(&half).contains("together"));
+        // settings of another source are ignored, not required
+        assert!(load(&[("APG_ETCD_ENDPOINTS", "nonsense")]).unwrap().etcd.is_none());
     }
 
     #[test]

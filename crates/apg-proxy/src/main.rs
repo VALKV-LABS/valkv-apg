@@ -14,6 +14,7 @@ use apg_proxy::acme;
 use apg_proxy::applier::Applier;
 use apg_proxy::config::{Config, ConfigSource};
 use apg_proxy::source_api::{ApiSource, ApiSourceConfig};
+use apg_proxy::source_etcd::EtcdSource;
 use apg_proxy::gateway::Gateway;
 use apg_proxy::proxy::{ApgProxy, ProxySettings};
 use apg_proxy::source_file::{self, FileSource};
@@ -88,10 +89,7 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
 
     let schemas = Arc::new(Schemas::load()?);
     let tls = Arc::new(TlsStore::new(config.tls_fallback.as_ref())?.with_secrets(config.secrets.clone()));
-    let source_name = match config.source {
-        ConfigSource::File => "file",
-        ConfigSource::ApiPoll => "api_poll",
-    };
+    let source_name = config.source.name();
     let gateway = Gateway::with_upstreams(config.node_id.clone(), source_name, config.stale_after_secs(), config.upstream.clone());
 
     // Each source is prepared here, on the main thread, so a configuration
@@ -100,6 +98,7 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
     enum Source {
         File(FileSource),
         Api(Arc<ApiSource>, String),
+        Etcd(Arc<EtcdSource>),
     }
     let source = match config.source {
         ConfigSource::File => {
@@ -136,6 +135,14 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
             )?;
             Source::Api(Arc::new(api), poll.admin_url)
         }
+        ConfigSource::Etcd => {
+            let settings = config.etcd.clone().expect("present for etcd");
+            // Unreadable trust material stops the node here, not in a retry loop.
+            settings.tls_material()?;
+            // As with a control plane: the cache serves at once, before etcd answers.
+            let applier = Arc::new(Applier::open(&config.data_dir, gateway.clone(), tls.clone())?);
+            Source::Etcd(Arc::new(EtcdSource { settings, applier, gateway: gateway.clone(), node_id: config.node_id.clone(), region: config.region.clone() }))
+        }
     };
 
     // Plugin state that outlives a restart: quota counters.
@@ -150,7 +157,7 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
     let usage = Arc::new(apg_proxy::usage::Usage::new(config.usage_interval_secs, config.usage_by_consumer, Some(PathBuf::from(&config.data_dir).join("usage-queue.json"))));
     let _ = gateway.usage.set(usage.clone());
     let usage_sink = match &source {
-        Source::File(_) => match &config.usage_file {
+        Source::File(_) | Source::Etcd(_) => match &config.usage_file {
             Some(path) => apg_proxy::usage::UsageSink::File(PathBuf::from(path)),
             None => apg_proxy::usage::UsageSink::Discard,
         },
@@ -163,8 +170,8 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
         },
     };
 
-    // Certificate issuance. With a control plane the fleet is coordinated
-    // through it; from a file this node is on its own (spec TLS-12).
+    // Certificate issuance. With a control plane (or etcd) the fleet is
+    // coordinated through it; from a file this node is on its own (spec TLS-12).
     let coordination = match &source {
         Source::File(_) => acme::Coordination::Local { data_dir: PathBuf::from(&config.data_dir) },
         Source::Api(api, admin_url) => acme::Coordination::Fleet(acme::Fleet {
@@ -173,6 +180,8 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
             http: api.client(),
             node_id: config.node_id.clone(),
         }),
+        // Without a control plane, etcd shares challenges and certificates across the fleet.
+        Source::Etcd(etcd) => acme::Coordination::Etcd(Box::new(acme::EtcdFleet::new(etcd.settings.clone(), config.node_id.clone()))),
     };
     let certificates = acme::Manager::new(config.acme.clone(), gateway.clone(), tls.clone(), config.secrets.clone(), coordination)?;
 
@@ -212,6 +221,10 @@ fn run(upgrade: bool) -> anyhow::Result<()> {
                     Source::Api(api, admin_url) => {
                         tokio::spawn(api.clone().run());
                         tokio::spawn(api.heartbeat(admin_url));
+                    }
+                    Source::Etcd(etcd) => {
+                        tokio::spawn(etcd.clone().run());
+                        tokio::spawn(etcd.heartbeat());
                     }
                 }
                 match mgmt_addr {
