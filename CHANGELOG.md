@@ -27,6 +27,12 @@ the project uses [Semantic Versioning](https://semver.org/).
   certificates through etcd leases, without Postgres or the admin. Requires
   `APG_SECRET_KEY` (#17).
 
+### Fixed
+- `path_segment:<n>` partition keys are percent-decoded before they are hashed. A key such as
+  `a/b`, sent as `a%2Fb`, was hashed in its escaped form and routed to another shard than the
+  one the backend computes from the decoded key. Segments whose escapes do not decode to UTF-8
+  are used as written.
+
 ## [0.1.4] - 2026-11-17
 
 ### Added

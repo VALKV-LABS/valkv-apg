@@ -226,7 +226,7 @@ impl KeySource<'_> {
                 ("header", name) => header(self.req, name).unwrap_or(""),
                 ("cookie", name) => header(self.req, "cookie").unwrap_or("").split(';').filter_map(|pair| pair.trim().split_once('=')).find(|(k, _)| *k == name).map_or("", |(_, v)| v),
                 ("path_prefix", n) => return n.parse().ok().map(|n| crate::limits::path_prefix(self.path, n)),
-                ("path_segment", n) => n.parse().ok().and_then(|n| partition::path_segment(self.path, n)).unwrap_or(""),
+                ("path_segment", n) => return n.parse().ok().and_then(|n| partition::path_segment(self.path, n)).filter(|s| !s.is_empty()).map(|s| s.into_owned()),
                 ("query", name) => self.query.split('&').map(|pair| pair.split_once('=').unwrap_or((pair, ""))).find(|(k, _)| *k == name).map_or("", |(_, v)| v),
                 _ => "",
             },
