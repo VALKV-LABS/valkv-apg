@@ -56,7 +56,7 @@ A map that is not valid (overlapping ranges, a start after its end, a duplicate 
 |---|---|---|
 | `shard_map` | | The map, by id or by name, in the service's workspace. |
 | `namespace` | | Use this instead of `shard_map` to pick the map per request: a key selector whose value is the map's name. For example, `path_segment:2` reads it from `/tables/<map>/…`. |
-| `key` | required | Where the partition key is: `header:<name>` (gRPC metadata is headers), `query:<name>`, `cookie:<name>`, `path_segment:<n>` (1 is the first segment), or `json:<field>`. |
+| `key` | required | Where the partition key is: `header:<name>` (gRPC metadata is headers), `query:<name>`, `cookie:<name>`, `path_segment:<n>` (1 is the first segment, percent-decoded, so `%2F` is part of the key and the key hashes as the backend reads it), or `json:<field>`. |
 | `read_preference` | `primary` | With `replica`, GET, HEAD and OPTIONS requests may go to a healthy replica marked `readable`. Writes never do. |
 | `headers.shard` / `headers.epoch` | `x-shard-id` / `x-expected-epoch` | Set on the forwarded request. `null` sends nothing. |
 | `headers.tenant` | none | Carries the authenticated consumer's `custom_id`, or its id if it has none. |

@@ -11,6 +11,7 @@
 //!
 //! The pieces here decide; [`crate::proxy`] does the I/O.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -89,9 +90,40 @@ pub fn json_field(body: &[u8], field: &str) -> Result<Option<String>, Refusal> {
     })
 }
 
-/// The `n`-th segment (from 1) of a path: `path_segment:2` of `/tables/users/rows/7` is `users`.
-pub fn path_segment(path: &str, n: usize) -> Option<&str> {
-    path.split('/').filter(|s| !s.is_empty()).nth(n.checked_sub(1)?)
+/// The `n`-th segment (from 1) of a path, percent-decoded: `path_segment:2`
+/// of `/tables/users/rows/7` is `users`, and of `/tables/a%20b%2Fc` is `a b/c`.
+///
+/// A key is data, so it is taken as the backend will read it: the request
+/// path keeps escapes of reserved characters (an encoded `/` must not split a
+/// segment), and a key hashed in its escaped form would land on another shard
+/// than the one the backend computes. A segment whose escapes do not decode to
+/// UTF-8 is taken as it is.
+pub fn path_segment(path: &str, n: usize) -> Option<Cow<'_, str>> {
+    let raw = path.split('/').filter(|s| !s.is_empty()).nth(n.checked_sub(1)?)?;
+    Some(percent_decode(raw))
+}
+
+fn percent_decode(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
+    let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1).copied().and_then(hex), bytes.get(i + 2).copied().and_then(hex)) {
+            (b'%', Some(h), Some(l)) => {
+                out.push(h << 4 | l);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_or(Cow::Borrowed(s), Cow::Owned)
 }
 
 /// Whether a response says the request reached a node that is not, or no
@@ -211,10 +243,22 @@ mod tests {
         assert_eq!(json_field(body, "missing").unwrap(), None);
         assert_eq!(json_field(b"<xml/>", "tenant").unwrap_err(), BODY_NOT_JSON);
 
-        assert_eq!(path_segment("/tables/users/rows/7", 2), Some("users"));
-        assert_eq!(path_segment("//tables//users", 2), Some("users"));
+        assert_eq!(path_segment("/tables/users/rows/7", 2).as_deref(), Some("users"));
+        assert_eq!(path_segment("//tables//users", 2).as_deref(), Some("users"));
         assert_eq!(path_segment("/tables", 2), None);
         assert_eq!(path_segment("/tables", 0), None);
+    }
+
+    // The backend decodes the path, and places the key by the decoded bytes.
+    #[test]
+    fn path_segment_keys_are_percent_decoded() {
+        assert_eq!(path_segment("/t/a%20b%2Fc%25", 2).as_deref(), Some("a b/c%"));
+        assert_eq!(path_segment("/t/caf%C3%A9", 2).as_deref(), Some("café"));
+        assert_eq!(path_segment("/t/café", 2).as_deref(), Some("café"));
+        // Not an escape, or escapes that are not UTF-8: taken as written.
+        assert_eq!(path_segment("/t/100%", 2).as_deref(), Some("100%"));
+        assert_eq!(path_segment("/t/%zz", 2).as_deref(), Some("%zz"));
+        assert_eq!(path_segment("/t/%FF", 2).as_deref(), Some("%FF"));
     }
 
     #[test]
