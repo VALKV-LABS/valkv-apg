@@ -32,6 +32,10 @@ the project uses [Semantic Versioning](https://semver.org/).
   `a/b`, sent as `a%2Fb`, was hashed in its escaped form and routed to another shard than the
   one the backend computes from the decoded key. Segments whose escapes do not decode to UTF-8
   are used as written.
+- Requests from HTTP/2 clients to a service with `http_version: "2"` no longer fail with `502`
+  when `host_header` is `preserve` (the default). An HTTP/2 client sends its host only as
+  `:authority`, which the node dropped when it rewrote the upstream path, so the upstream request
+  had no authority. The node now passes the client's host on as `Host`.
 
 ## [0.1.4] - 2026-11-17
 

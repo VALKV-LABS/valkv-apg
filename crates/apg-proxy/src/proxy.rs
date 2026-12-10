@@ -1154,7 +1154,7 @@ impl ProxyHttp for ApgProxy {
         }
     }
 
-    async fn upstream_request_filter(&self, _session: &mut Session, upstream: &mut RequestHeader, ctx: &mut Self::CTX) -> pingora_core::Result<()> {
+    async fn upstream_request_filter(&self, session: &mut Session, upstream: &mut RequestHeader, ctx: &mut Self::CTX) -> pingora_core::Result<()> {
         let (Some(matched), Some(service), Some(backend)) = (&ctx.matched, &ctx.service, ctx.picked.as_ref().map(|p| &p.backend)) else { return Ok(()) };
 
         // Path: strip_path, then rewrite, keeping the query string.
@@ -1258,7 +1258,17 @@ impl ProxyHttp for ApgProxy {
 
         // Host header (spec HDR-3).
         match service.spec.host_header.as_str() {
-            "preserve" => {}
+            "preserve" => {
+                // An HTTP/2 client names the host in :authority only, and the
+                // upstream URI above is path-only: keep the client's authority
+                // as the Host header, or an HTTP/2 upstream request has none
+                // (and fails with 502).
+                if upstream.headers.get(http::header::HOST).is_none()
+                    && let Some(authority) = session.req_header().uri.authority()
+                {
+                    upstream.insert_header(http::header::HOST, authority.as_str())?;
+                }
+            }
             "backend" => {
                 upstream.insert_header("host", backend.target.as_str())?;
             }
