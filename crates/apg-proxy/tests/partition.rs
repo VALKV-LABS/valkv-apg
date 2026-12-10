@@ -137,12 +137,22 @@ impl ShutdownSignalWatch for Never {
 
 /// Starts a node in front of `gateway` and returns its address.
 fn node(gateway: Arc<Gateway>) -> String {
+    node_with(gateway, false)
+}
+
+/// The same; with `h2c`, clients may also speak HTTP/2 in plaintext.
+fn node_with(gateway: Arc<Gateway>, h2c: bool) -> String {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let addr = format!("127.0.0.1:{port}");
     let mut server = Server::new_with_opt_and_conf(None, ServerConf { threads: 2, ..ServerConf::default() });
     server.bootstrap();
     let proxy = ApgProxy::new(gateway, ProxySettings { http_mode: HttpMode::Proxy, traffic_health_path: None, trusted_proxies: vec![], stub_upstream: false, https_port: None });
     let mut service = pingora_proxy::http_proxy_service(&server.configuration, proxy);
+    if h2c {
+        let mut options = pingora_core::apps::HttpServerOptions::default();
+        options.h2c = true;
+        service.app_logic_mut().expect("proxy app").server_options = Some(options);
+    }
     service.add_tcp(&addr);
     server.add_service(service);
     std::thread::spawn(move || server.run(RunArgs { shutdown_signal: Box::new(Never) }));
@@ -390,4 +400,43 @@ async fn grpc_over_http2_routes_by_metadata_and_fails_over_on_a_stale_grpc_statu
     let res = client().post(format!("http://{node}/users.v1.Users/Get")).header("content-type", "application/grpc").send().await.unwrap();
     assert_eq!(res.status(), 400);
     assert_eq!(new.seen().len(), 1);
+}
+
+/// An HTTP/2 client names the host in `:authority` only. With the default
+/// `host_header: preserve`, an HTTP/2 backend must still be reached (the
+/// upstream request needs an authority) and see the host the client asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_http2_client_reaches_an_http2_backend_with_its_host_preserved() {
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backend_addr = listener.local_addr().unwrap().to_string();
+    let hosts = Arc::new(Mutex::new(Vec::new()));
+    let log = hosts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = listener.accept().await else { return };
+            let log = log.clone();
+            tokio::spawn(async move {
+                let service = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let log = log.clone();
+                    async move {
+                        let host = req.uri().authority().map(|a| a.to_string()).or_else(|| req.headers().get("host").and_then(|v| v.to_str().ok()).map(str::to_string));
+                        log.lock().push(host);
+                        Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(200).body(String::new()).unwrap())
+                    }
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(TokioIo::new(s), service).await;
+            });
+        }
+    });
+    let gateway = Gateway::new("n".into(), "etcd", 30);
+    gateway.install(&resources_with(json!({ "http_version": "2" }), json!({}), one_shard(&backend_addr, 1, json!([])), 1), 1);
+    let node = node_with(gateway, true);
+
+    let client = reqwest::Client::builder().http2_prior_knowledge().timeout(Duration::from_secs(10)).build().unwrap();
+    let res = client.get(format!("http://{node}/users/17")).header("x-partition-key", "17").send().await.unwrap();
+    assert_eq!(res.version(), reqwest::Version::HTTP_2);
+    assert_eq!(res.status(), 200);
+    assert_eq!(hosts.lock().as_slice(), [Some(node.clone())]);
 }
